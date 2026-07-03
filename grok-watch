@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""
+grok-watch — Stream a live Grok session's conversation, tool calls, and artifacts.
+
+Usage:
+    grok-watch                          # auto-detect latest session in cwd
+    grok-watch --session <uuid>         # watch specific session
+    grok-watch --workspace /path/to/dir # watch latest session for a workspace
+    grok-watch --list                   # list recent sessions
+    grok-watch --follow                 # keep streaming until session ends (default)
+    grok-watch --no-follow              # dump current state and exit
+    grok-watch --artifacts              # also watch for file artifacts
+    grok-watch --json                   # raw JSON output (for piping)
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+from datetime import datetime
+
+# ── Constants ─────────────────────────────────────────────────
+
+GROK_SESSIONS_DIR = Path.home() / ".grok" / "sessions"
+POLL_INTERVAL = 2  # seconds between polls
+MAX_CONTENT_LEN = 500  # truncate long messages in pretty mode
+
+# ── Colors ────────────────────────────────────────────────────
+
+class C:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    BLUE = "\033[34m"
+    MAGENTA = "\033[35m"
+    CYAN = "\033[36m"
+    GRAY = "\033[90m"
+
+    @staticmethod
+    def disable():
+        for attr in ["BOLD", "DIM", "RED", "GREEN", "YELLOW", "BLUE", "MAGENTA", "CYAN", "GRAY", "RESET"]:
+            setattr(C, attr, "")
+
+
+# ── Session discovery ─────────────────────────────────────────
+
+def find_sessions_dir(workspace: str | None = None) -> Path:
+    """Find the sessions directory for a workspace."""
+    if workspace:
+        encoded = urllib.parse.quote(workspace, safe="")
+    else:
+        # Use cwd
+        encoded = urllib.parse.quote(os.getcwd(), safe="")
+    
+    sessions_dir = GROK_SESSIONS_DIR / encoded
+    if not sessions_dir.exists():
+        # Try without encoding
+        for d in GROK_SESSIONS_DIR.iterdir():
+            decoded = urllib.parse.unquote(d.name)
+            target = workspace or os.getcwd()
+            if decoded == target:
+                return d
+    return sessions_dir
+
+
+def list_sessions(workspace: str | None = None, limit: int = 10) -> list[dict]:
+    """List recent sessions sorted by modification time."""
+    sessions_dir = find_sessions_dir(workspace)
+    if not sessions_dir.exists():
+        return []
+
+    sessions = []
+    for d in sessions_dir.iterdir():
+        if d.is_dir() and len(d.name) == 36 and "-" in d.name:  # UUID format
+            chat_file = d / "chat_history.jsonl"
+            if chat_file.exists():
+                mtime = chat_file.stat().st_mtime
+                # Count lines
+                with open(chat_file) as f:
+                    lines = sum(1 for _ in f)
+                sessions.append({
+                    "uuid": d.name,
+                    "path": str(d),
+                    "modified": datetime.fromtimestamp(mtime).isoformat(),
+                    "messages": lines,
+                })
+    
+    sessions.sort(key=lambda s: s["modified"], reverse=True)
+    return sessions[:limit]
+
+
+def find_latest_session(workspace: str | None = None) -> Path | None:
+    """Find the most recently modified session."""
+    sessions = list_sessions(workspace, limit=1)
+    if sessions:
+        return Path(sessions[0]["path"])
+    return None
+
+
+# ── Message parsing ───────────────────────────────────────────
+
+def extract_content(content) -> str:
+    """Extract text from message content (string or list of blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict):
+                if "text" in block:
+                    parts.append(block["text"])
+                elif block.get("type") == "tool_use":
+                    name = block.get("name", "?")
+                    inp = block.get("input", {})
+                    # Summarize tool call
+                    if name == "run_terminal_command":
+                        cmd = inp.get("command", "")
+                        parts.append(f"[tool: {name}] {cmd[:200]}")
+                    elif name == "search_replace":
+                        fp = inp.get("file_path", "")
+                        parts.append(f"[tool: {name}] {fp}")
+                    elif name == "read_file":
+                        fp = inp.get("target_file", "")
+                        parts.append(f"[tool: read_file] {fp}")
+                    elif name == "todo_write":
+                        todos = inp.get("todos", [])
+                        summary = ", ".join(t.get("content", t.get("id", "?"))[:40] for t in todos[:3])
+                        parts.append(f"[tool: todo] {summary}")
+                    else:
+                        parts.append(f"[tool: {name}]")
+                elif block.get("type") == "tool_result":
+                    content_inner = block.get("content", "")
+                    if isinstance(content_inner, str):
+                        parts.append(f"[result] {content_inner[:150]}")
+                    elif isinstance(content_inner, list):
+                        for sub in content_inner:
+                            if isinstance(sub, dict) and "text" in sub:
+                                parts.append(f"[result] {sub['text'][:150]}")
+        return " ".join(parts)
+    return str(content)
+
+
+def format_role(role: str) -> str:
+    """Colorize role label."""
+    role_colors = {
+        "user": f"{C.GREEN}{C.BOLD}USER{C.RESET}",
+        "assistant": f"{C.BLUE}{C.BOLD}AGENT{C.RESET}",
+        "system": f"{C.GRAY}SYSTEM{C.RESET}",
+        "tool": f"{C.YELLOW}TOOL{C.RESET}",
+    }
+    return role_colors.get(role, f"{C.DIM}{role}{C.RESET}")
+
+
+def is_system_noise(content: str) -> bool:
+    """Filter out system messages that are just noise."""
+    noise_patterns = [
+        "You are Grok",
+        "system-reminder",
+        "user_info",
+        "Available Skills",
+        "Running Background Tasks",
+        "Connected MCP Servers",
+        "monitor events from",
+    ]
+    return any(p in content for p in noise_patterns)
+
+
+# ── Artifact watcher ──────────────────────────────────────────
+
+def scan_artifacts(watch_dirs: list[str]) -> dict[str, float]:
+    """Scan directories for files and return {path: mtime}."""
+    artifacts = {}
+    for d in watch_dirs:
+        p = Path(d)
+        if p.exists():
+            for f in p.rglob("*"):
+                if f.is_file():
+                    artifacts[str(f)] = f.stat().st_mtime
+    return artifacts
+
+
+# ── Main stream loop ──────────────────────────────────────────
+
+def stream_session(
+    session_dir: Path,
+    follow: bool = True,
+    show_artifacts: bool = False,
+    json_output: bool = False,
+    artifact_dirs: list[str] | None = None,
+):
+    """Stream a session's conversation in real-time."""
+    chat_file = session_dir / "chat_history.jsonl"
+    events_file = session_dir / "events.jsonl"
+
+    if not chat_file.exists():
+        print(f"{C.RED}No chat_history.jsonl found in {session_dir}{C.RESET}", file=sys.stderr)
+        sys.exit(1)
+
+    # Header
+    if not json_output:
+        print(f"{C.BOLD}{'─' * 60}{C.RESET}")
+        print(f"{C.BOLD}grok-watch{C.RESET} {C.DIM}— session {session_dir.name[:8]}...{C.RESET}")
+        print(f"{C.DIM}{session_dir}{C.RESET}")
+        print(f"{C.BOLD}{'─' * 60}{C.RESET}")
+        print()
+
+    last_line = 0
+    known_artifacts: dict[str, float] = {}
+    if show_artifacts and artifact_dirs:
+        known_artifacts = scan_artifacts(artifact_dirs)
+
+    while True:
+        # Read new chat lines
+        try:
+            with open(chat_file) as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            if follow:
+                time.sleep(POLL_INTERVAL)
+                continue
+            break
+
+        new_lines = lines[last_line:]
+        last_line = len(lines)
+
+        for line in new_lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            role = msg.get("role", "?")
+            content = extract_content(msg.get("content", ""))
+
+            # Skip system noise
+            if is_system_noise(content):
+                continue
+
+            if not content.strip():
+                continue
+
+            if json_output:
+                print(json.dumps({"role": role, "content": content[:2000], "ts": msg.get("timestamp", "")}))
+                sys.stdout.flush()
+            else:
+                # Truncate for pretty display
+                display = content[:MAX_CONTENT_LEN]
+                if len(content) > MAX_CONTENT_LEN:
+                    display += f" {C.DIM}...({len(content)} chars){C.RESET}"
+
+                timestamp = ""
+                if "timestamp" in msg:
+                    try:
+                        ts = datetime.fromisoformat(msg["timestamp"])
+                        timestamp = f"{C.DIM}[{ts.strftime('%H:%M:%S')}]{C.RESET} "
+                    except (ValueError, TypeError):
+                        pass
+
+                print(f"{timestamp}{format_role(role)} {display}")
+                sys.stdout.flush()
+
+        # Check for new artifacts
+        if show_artifacts and artifact_dirs:
+            current = scan_artifacts(artifact_dirs)
+            new_files = set(current.keys()) - set(known_artifacts.keys())
+            for f in sorted(new_files):
+                size = Path(f).stat().st_size
+                if json_output:
+                    print(json.dumps({"type": "artifact", "path": f, "size": size}))
+                else:
+                    print(f"{C.MAGENTA}[ARTIFACT]{C.RESET} {f} ({size:,} bytes)")
+                sys.stdout.flush()
+            known_artifacts = current
+
+        if not follow:
+            break
+
+        # Check if session is still active (no writes for 30s = done)
+        if chat_file.exists():
+            age = time.time() - chat_file.stat().st_mtime
+            if age > 60 and last_line > 0:
+                if not json_output:
+                    print(f"\n{C.DIM}Session idle for {age:.0f}s — appears complete.{C.RESET}")
+                break
+
+        time.sleep(POLL_INTERVAL)
+
+
+# ── CLI ───────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="grok-watch",
+        description="Stream a live Grok session's conversation, tool calls, and artifacts.",
+    )
+    parser.add_argument("--session", "-s", help="Session UUID to watch")
+    parser.add_argument("--workspace", "-w", help="Workspace path (default: cwd)")
+    parser.add_argument("--list", "-l", action="store_true", help="List recent sessions")
+    parser.add_argument("--no-follow", action="store_true", help="Dump current state and exit")
+    parser.add_argument("--artifacts", "-a", nargs="*", default=None,
+                        help="Watch directories for new artifacts (e.g., reproductions/)")
+    parser.add_argument("--json", action="store_true", help="Raw JSON output")
+    parser.add_argument("--no-color", action="store_true", help="Disable colors")
+
+    args = parser.parse_args()
+
+    if args.no_color or not sys.stdout.isatty():
+        C.disable()
+
+    # List mode
+    if args.list:
+        sessions = list_sessions(args.workspace, limit=15)
+        if not sessions:
+            print("No sessions found.")
+            sys.exit(0)
+        print(f"{C.BOLD}{'UUID':<40} {'Modified':<22} {'Messages':>8}{C.RESET}")
+        print("─" * 72)
+        for s in sessions:
+            modified = s["modified"][:19].replace("T", " ")
+            print(f"{s['uuid']:<40} {modified:<22} {s['messages']:>8}")
+        sys.exit(0)
+
+    # Find session
+    if args.session:
+        sessions_dir = find_sessions_dir(args.workspace)
+        session_dir = sessions_dir / args.session
+        if not session_dir.exists():
+            # Partial match
+            matches = [d for d in sessions_dir.iterdir() if d.name.startswith(args.session)]
+            if len(matches) == 1:
+                session_dir = matches[0]
+            elif len(matches) > 1:
+                print(f"Ambiguous session prefix '{args.session}', matches: {[m.name for m in matches]}")
+                sys.exit(1)
+            else:
+                print(f"Session not found: {args.session}")
+                sys.exit(1)
+    else:
+        session_dir = find_latest_session(args.workspace)
+        if not session_dir:
+            print("No sessions found. Is Grok running?")
+            sys.exit(1)
+
+    # Artifact dirs
+    artifact_dirs = args.artifacts if args.artifacts is not None else None
+    show_artifacts = artifact_dirs is not None
+    if show_artifacts and not artifact_dirs:
+        # Default: watch reproductions/ in cwd
+        artifact_dirs = ["reproductions/"]
+
+    stream_session(
+        session_dir=session_dir,
+        follow=not args.no_follow,
+        show_artifacts=show_artifacts,
+        json_output=args.json,
+        artifact_dirs=artifact_dirs,
+    )
+
+
+if __name__ == "__main__":
+    main()
